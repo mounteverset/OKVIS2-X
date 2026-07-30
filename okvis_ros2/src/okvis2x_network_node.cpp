@@ -19,6 +19,9 @@
  */
 
 #include <functional>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <iostream>
 #include <fstream>
 #include <iostream>
@@ -40,6 +43,7 @@
 #include <okvis/ViParametersReader.hpp>
 #include <okvis/SubmappingInterface.hpp>
 #include <okvis/Processor.hpp>
+#include <geometry_msgs/msg/point_stamped.hpp>
 #if defined(OKVIS_STEREO_NETWORK_PROCESSOR) || defined(OKVIS_DFUSION_NETWORK_PROCESSOR)
   #if defined(OKVIS_STEREO_NETWORK_PROCESSOR)
     #include <okvis/Stereo2DepthProcessor.hpp>
@@ -50,11 +54,17 @@
 #elif defined(OKVIS_LANGUAGE_NETWORK_PROCESSOR)
   #include <okvis/VisionLanguageProcessor.hpp>
   #include <language_feature_msgs/msg/tensor.hpp>
+  #include <language_feature_msgs/srv/find_object_locations_by_embedding.hpp>
 #else
   #error "One of (OKVIS_STEREO_NETWORK_PROCESSOR || OKVIS_DFUSION_NETWORK_PROCESSOR) / OKVIS_LANGUAGE_NETWORK_PROCESSOR must be defined"
 #endif
 
 #include <std_srvs/srv/set_bool.hpp>
+#include <tf2/exceptions.h>
+#include <tf2/time.h>
+#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_listener.h>
 
 
 std::atomic_bool shtdown; ///< Shutdown requested?
@@ -306,6 +316,13 @@ int main(int argc, char **argv) {
 
   // Setup Language Query Node (if needed)
   #ifdef OKVIS_LANGUAGE_NETWORK_PROCESSOR
+      std::string objectQuerySourceFrame = "map";
+      node->declare_parameter("object_query_source_frame", objectQuerySourceFrame);
+      node->get_parameter("object_query_source_frame", objectQuerySourceFrame);
+
+      auto tfBuffer = std::make_shared<tf2_ros::Buffer>(node->get_clock());
+      auto tfListener = std::make_shared<tf2_ros::TransformListener>(*tfBuffer);
+
       // Also set up query node
       rclcpp::Subscription<language_feature_msgs::msg::Tensor>::SharedPtr subLanuageEmbedding = 
             node->create_subscription<language_feature_msgs::msg::Tensor>("/language_processor/embedding", 1,
@@ -324,6 +341,109 @@ int main(int argc, char **argv) {
                             publisher.republishMeshes();
                             processor.se_interface_.setLanguageEmbedding(embedding_vector);
                           });
+
+      using FindObjectLocationsByEmbedding = language_feature_msgs::srv::FindObjectLocationsByEmbedding;
+      static std::atomic<uint64_t> objectLocationRequestCounter{0};
+      rclcpp::Service<FindObjectLocationsByEmbedding>::SharedPtr findObjectLocationsByEmbedding =
+        node->create_service<FindObjectLocationsByEmbedding>(
+          "/okvis/find_object_locations_by_embedding",
+          [&, tfBuffer, tfListener, objectQuerySourceFrame](
+            const std::shared_ptr<FindObjectLocationsByEmbedding::Request> request,
+            std::shared_ptr<FindObjectLocationsByEmbedding::Response> response) {
+
+            (void)tfListener;
+            response->locations.clear();
+            const uint64_t requestId = ++objectLocationRequestCounter;
+            const auto requestStart = std::chrono::steady_clock::now();
+            const size_t requestedMaxResults = request->max_results == 0 ? 1 : request->max_results;
+            const std::string requestedTargetFrame =
+              request->target_frame.empty() ? "map" : request->target_frame;
+
+            LOG(INFO) << "[object-location " << requestId << "] Received embedding lookup request: "
+                      << "tensor_size=" << request->tensor.size()
+                      << ", max_results=" << request->max_results
+                      << " (effective " << requestedMaxResults << ")"
+                      << ", target_frame='" << requestedTargetFrame
+                      << "', source_frame='" << objectQuerySourceFrame << "'";
+
+            if (request->tensor.size() != Descriptor::SizeAtCompileTime) {
+              LOG(WARNING) << "[object-location " << requestId
+                           << "] Object-location query embedding has size "
+                           << request->tensor.size()
+                           << ", expected " << Descriptor::SizeAtCompileTime
+                           << ". Returning an empty response.";
+              const auto totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - requestStart).count();
+              LOG(INFO) << "[object-location " << requestId << "] Finished request in "
+                        << totalMs << " ms; candidates=0, response_locations=0, "
+                        << "transformed_or_copied=0, transform_failures=0";
+              return;
+            }
+
+            const auto embeddingCopyStart = std::chrono::steady_clock::now();
+            Descriptor embedding_vector;
+            for(int i = 0; i < Descriptor::SizeAtCompileTime; i++){
+              embedding_vector[i] = static_cast<float>(request->tensor.at(i));
+            }
+            const auto embeddingCopyMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - embeddingCopyStart).count();
+            LOG(INFO) << "[object-location " << requestId << "] Copied embedding in "
+                      << embeddingCopyMs << " ms";
+
+            const auto lookupStart = std::chrono::steady_clock::now();
+            LOG(INFO) << "[object-location " << requestId
+                      << "] Calling SubmappingInterface::findObjectLocations";
+            const auto objectLocations =
+              processor.se_interface_.findObjectLocations(embedding_vector, requestedMaxResults);
+            const auto lookupMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - lookupStart).count();
+            LOG(INFO) << "[object-location " << requestId
+                      << "] SubmappingInterface::findObjectLocations returned "
+                      << objectLocations.size() << " locations in " << lookupMs << " ms";
+
+            size_t transformedLocations = 0;
+            size_t transformFailures = 0;
+            for (const auto& objectLocation : objectLocations) {
+              geometry_msgs::msg::PointStamped pointIn;
+              pointIn.header.stamp = node->now();
+              pointIn.header.frame_id = objectQuerySourceFrame;
+              pointIn.point.x = objectLocation.position_W.x();
+              pointIn.point.y = objectLocation.position_W.y();
+              pointIn.point.z = objectLocation.position_W.z();
+
+              LOG(INFO) << "[object-location " << requestId << "] Candidate "
+                        << response->locations.size() + transformFailures
+                        << " in source frame: x=" << pointIn.point.x
+                        << ", y=" << pointIn.point.y
+                        << ", z=" << pointIn.point.z;
+
+              if (requestedTargetFrame == objectQuerySourceFrame) {
+                response->locations.push_back(pointIn);
+                transformedLocations++;
+                continue;
+              }
+
+              try {
+                geometry_msgs::msg::PointStamped pointOut;
+                pointOut = tfBuffer->transform(pointIn, requestedTargetFrame, tf2::durationFromSec(0.2));
+                response->locations.push_back(pointOut);
+                transformedLocations++;
+              } catch (const tf2::TransformException& ex) {
+                transformFailures++;
+                LOG(WARNING) << "[object-location " << requestId
+                             << "] Could not transform object location from "
+                             << objectQuerySourceFrame << " to " << requestedTargetFrame
+                             << ": " << ex.what();
+              }
+            }
+            const auto totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - requestStart).count();
+            LOG(INFO) << "[object-location " << requestId << "] Finished request in "
+                      << totalMs << " ms; candidates=" << objectLocations.size()
+                      << ", response_locations=" << response->locations.size()
+                      << ", transformed_or_copied=" << transformedLocations
+                      << ", transform_failures=" << transformFailures;
+          });
   #endif
 
   // require a special termination handler to properly close

@@ -467,6 +467,7 @@ if(BUILD_ROS2)
   find_package(Eigen3 REQUIRED)
   find_package(OpenCV REQUIRED)
   find_package(cv_bridge REQUIRED)
+  find_package(geometry_msgs REQUIRED)
   find_package(std_srvs REQUIRED)
   find_package(std_msgs REQUIRED)
   find_package(language_feature_msgs REQUIRED)
@@ -558,6 +559,7 @@ if(BUILD_ROS2)
     eigen3_cmake_module
     Eigen3
     sensor_msgs
+    geometry_msgs
     visualization_msgs
     language_feature_msgs
     std_srvs
@@ -584,6 +586,7 @@ if(BUILD_ROS2)
     Eigen3
     std_msgs
     std_srvs
+    geometry_msgs
     sensor_msgs
     visualization_msgs
     nav_msgs
@@ -683,7 +686,13 @@ if(BUILD_ROS2)
         ${PCL_LIBRARIES}
         okvis::DeepLearning
       )
-      ament_target_dependencies(okvis2x_language_network_node_subscriber std_msgs)
+      ament_target_dependencies(okvis2x_language_network_node_subscriber
+        std_msgs
+        geometry_msgs
+        language_feature_msgs
+        tf2
+        tf2_ros
+        tf2_geometry_msgs)
       install(TARGETS okvis2x_language_network_node_subscriber DESTINATION lib/${PROJECT_NAME})
     endif()
 
@@ -701,7 +710,13 @@ if(BUILD_ROS2)
           ${PCL_LIBRARIES}
           okvis::DeepLearning
         )
-        ament_target_dependencies(okvis2x_language_network_node_realsense std_msgs)
+        ament_target_dependencies(okvis2x_language_network_node_realsense
+          std_msgs
+          geometry_msgs
+          language_feature_msgs
+          tf2
+          tf2_ros
+          tf2_geometry_msgs)
         install(TARGETS okvis2x_language_network_node_realsense DESTINATION lib/${PROJECT_NAME})
       endif()
 

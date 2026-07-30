@@ -473,6 +473,7 @@ namespace okvis {
             isFinished_ = true;
             seMeshLookup_[prevKeyframeId_] = seSubmapLookup_[prevKeyframeId_].map->mesh();
             // Finish Objects for completed submap, means coloring of mesh for text query and extracting poses
+            std::lock_guard<std::mutex> object_lock(object_map_mtx_);
             objectMap_->finishSubmapObjects(prevKeyframeId_);
             return;
         }
@@ -495,6 +496,14 @@ namespace okvis {
           std::lock_guard _(language_embedding_mtx);
           languageDescriptor_ = languageDescriptor;
           has_language_ = true;
+        }
+
+        std::vector<ObjectQueryResult> findObjectLocations(const Descriptor& queryFeature, size_t maxResults) const {
+          std::lock_guard<std::mutex> object_lock(object_map_mtx_);
+          if(!objectMap_) {
+            return {};
+          }
+          return objectMap_->findObjectLocations(queryFeature, maxResults);
         }
 
         /**
@@ -840,6 +849,7 @@ namespace okvis {
         Descriptor languageDescriptor_;
         std::atomic_bool has_language_ = false;
         std::mutex language_embedding_mtx;
+        mutable std::mutex object_map_mtx_;
 
         size_t last_integrated_state_;
 

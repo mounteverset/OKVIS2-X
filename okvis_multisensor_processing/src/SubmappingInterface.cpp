@@ -908,11 +908,15 @@ namespace okvis {
 
                     // Do Matching of segments in current image and active Submap
                     TimerSwitchable diUnique("8.5.5 -- unique segments");
-                    cv::Mat unique_segments = objectMap_->processData(prevKeyframeId_,
-                                                                    invalid_depth_mask,
-                                                                    rgbData.second.measurement.deep_learning_data["sam_masks"],
-                                                                    rgbData.second.measurement.deep_learning_data["language_features"],
-                                                                    surface_segment_id);
+                    cv::Mat unique_segments;
+                    {
+                      std::lock_guard<std::mutex> object_lock(object_map_mtx_);
+                      unique_segments = objectMap_->processData(prevKeyframeId_,
+                                                                invalid_depth_mask,
+                                                                rgbData.second.measurement.deep_learning_data["sam_masks"],
+                                                                rgbData.second.measurement.deep_learning_data["language_features"],
+                                                                surface_segment_id);
+                    }
                     se::Image<se::id_t> unique_segments_as_se_image(unique_segments.cols, unique_segments.rows, reinterpret_cast<se::id_t*>(unique_segments.data));
                     diUnique.stop();
 
@@ -1022,7 +1026,10 @@ namespace okvis {
               seMeshLookup_[previousSubmapId_] = seSubmapLookup_[previousSubmapId_].map->mesh();
 
               // Finish Objects for completed submap, means coloring of mesh for text query and extracting poses
-              objectMap_->finishSubmapObjects(previousSubmapId_);
+              {
+                std::lock_guard<std::mutex> object_lock(object_map_mtx_);
+                objectMap_->finishSubmapObjects(previousSubmapId_);
+              }
             }
 
 
@@ -1071,7 +1078,12 @@ namespace okvis {
       LOG(INFO) << "There are " << seSubmapLookup_.size() << " submaps to save";
       for(auto it = seSubmapLookup_.begin(); it != seSubmapLookup_.end(); ++it){
         saveSubmap(it->first);
-        if(!objectMap_->saveObjects(it->first, meshesPath_, it->second.T_WK)) {
+        bool savedObjects = false;
+        {
+          std::lock_guard<std::mutex> object_lock(object_map_mtx_);
+          savedObjects = objectMap_->saveObjects(it->first, meshesPath_, it->second.T_WK);
+        }
+        if(!savedObjects) {
           LOG(WARNING) << "Could not save object level data for map " << it->first;
         }
         

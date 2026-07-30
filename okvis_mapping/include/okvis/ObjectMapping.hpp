@@ -77,6 +77,15 @@ namespace okvis{
 
     };
 
+    struct ObjectQueryResult {
+        EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+
+        se::id_t object_id;
+        map_id_t map_id;
+        float score;
+        Eigen::Vector3f position_W;
+    };
+
     class ObjectMap {
 
     public:
@@ -118,6 +127,10 @@ namespace okvis{
         void finishSubmapObjects(const map_id_t mapId);
 
         bool saveObjects(const map_id_t mapId, const std::string root_path, const Eigen::Affine3f& T_WM);
+
+        std::vector<ObjectQueryResult> findObjectLocations(
+            const Descriptor& query_feature,
+            size_t max_results) const;
 
         se::id_t obtainNewId();
 

@@ -11,6 +11,8 @@
 
 #include <okvis/ObjectMapping.hpp>
 
+#include <algorithm>
+
 #include <opencv2/imgcodecs.hpp> 
 #include <okvis/timing/Timer.hpp>
 
@@ -454,6 +456,55 @@ namespace okvis{
 
         submapObjects_.at(mapId).at(segmentId).updateVisionLanguageDescriptor(vl_feature, num_evaluated_pixels);
 
+    }
+
+
+    std::vector<ObjectQueryResult> ObjectMap::findObjectLocations(
+        const Descriptor& query_feature,
+        size_t max_results) const
+    {
+        if (max_results == 0) {
+            max_results = 1;
+        }
+        if (query_feature.norm() == 0.0f) {
+            return {};
+        }
+
+        const Descriptor normalized_query = query_feature.normalized();
+        std::vector<ObjectQueryResult> results;
+
+        for (const auto& submap_objects : submapObjects_) {
+            const map_id_t map_id = submap_objects.first;
+            const auto submap_it = seSubmapLookup_.find(map_id);
+            if (submap_it == seSubmapLookup_.end()) {
+                continue;
+            }
+
+            for (const auto& object : submap_objects.second) {
+                const SubmapObject& submap_object = object.second;
+                if (!submap_object.finished_ || submap_object.vl_feature_.norm() == 0.0f) {
+                    continue;
+                }
+
+                ObjectQueryResult result;
+                result.object_id = object.first;
+                result.map_id = map_id;
+                result.score = submap_object.vl_feature_.normalized().dot(normalized_query);
+                result.position_W = submap_it->second.T_WK * submap_object.segmentInfo_.centroid;
+                results.push_back(result);
+            }
+        }
+
+        std::sort(results.begin(), results.end(),
+                  [](const ObjectQueryResult& lhs, const ObjectQueryResult& rhs) {
+                    return lhs.score > rhs.score;
+                  });
+
+        if (results.size() > max_results) {
+            results.resize(max_results);
+        }
+
+        return results;
     }
 
 

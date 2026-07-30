@@ -14,6 +14,8 @@
     <arg name="stereo_network" default="false"/>
     <arg name="depth_fusion" default="false"/>
     <arg name="vision_language" default="false"/>
+    <arg name="object_location_target_frame" default="map"/>
+    <arg name="object_location_lookup_timeout_sec" default="5.0"/>
     <set_env name="OMP_NUM_THREADS" value="2"/>
     <!-- Add mesh for RVIZ visualization. In case you are using a different mesh, you will have to adjust
          the IMU-to-body extrinsics (T_BS) in the okvis2 config file -->
@@ -71,6 +73,12 @@
     </node>
 
     <node pkg="language_feature_node" exec="query_to_tensor" name="language_feature_node" if="$(var vision_language)">
+    </node>
+
+    <node pkg="language_feature_node" exec="object_location_service" name="language_object_location_service" output="screen" emulate_tty="true" if="$(var vision_language)">
+        <param name="internal_service_name" value="/okvis/find_object_locations_by_embedding"/>
+        <param name="target_frame" value="$(var object_location_target_frame)"/>
+        <param name="lookup_timeout_sec" type="float" value="$(var object_location_lookup_timeout_sec)"/>
     </node>
 
 
