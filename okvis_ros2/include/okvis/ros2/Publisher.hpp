@@ -29,6 +29,8 @@
 #endif
 #include <message_filters/subscriber.h>
 #include <message_filters/time_synchronizer.h>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_listener.h>
 #include <tf2_ros/transform_broadcaster.h>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/vector3_stamped.hpp>
@@ -204,6 +206,15 @@ class Publisher
   }
 
   /**
+   * @brief Configure a lower mesh cutoff in the navigation frame.
+   */
+  void setMeshFloorZ(float z_min, bool enabled) {
+    std::lock_guard<std::mutex> lock(submap_mesh_mtx_);
+    clip_mesh_below_floor_ = enabled;
+    mesh_floor_z_ = z_min;
+  }
+
+  /**
    * @brief Publish auxiliary state obtained from IMU real-time propagation
    */
   void publishRealTimePropagation(const okvis::Time& time, const Eigen::Vector3d& position, const Eigen::Quaterniond& orientation, 
@@ -211,10 +222,37 @@ class Publisher
 
   private:
 
+  /**
+   * @brief Align the internal OKVIS world with the navigation frame.
+   *
+   * Looks up navigation_frame_id -> tracking_frame_id without blocking,
+   * preferring the OKVIS state time and falling back to the latest robot TF,
+   * then combines it with
+   * estimator_frame_id -> tracking_frame_id from OKVIS.
+   * Only navigation_frame_id -> estimator_frame_id is broadcast, so the robot
+   * remains the sole owner of the tracking frame's parentage.
+   */
+  void publishNavigationAlignment(
+      const okvis::Time& timestamp,
+      const okvis::kinematics::Transformation& T_estimator_tracking);
+
+  bool getNavigationFromEstimator(Eigen::Matrix4f& transform);
+
   /// @name Node and subscriber related
   /// @{
 
   std::shared_ptr<rclcpp::Node> node_; ///< The node.
+
+  std::string navigationFrameId_ = "world"; ///< Alignment parent, normally the local odometry frame.
+  std::string estimatorFrameId_ = "world"; ///< Internal OKVIS world frame.
+  std::string trackingFrameId_ = "body"; ///< Robot-mounted frame represented by T_WB.
+  bool publishNavigationAlignment_ = false; ///< Publish navigation -> estimator TF.
+  std::shared_ptr<tf2_ros::Buffer> tfBuffer_; ///< Robot TF lookup buffer.
+  std::shared_ptr<tf2_ros::TransformListener> tfListener_; ///< Robot TF listener.
+  std::shared_ptr<tf2_ros::TransformBroadcaster> tfBroadcaster_; ///< Alignment broadcaster.
+  std::mutex frameAlignmentMutex_; ///< Serialises lookup and alignment publication.
+  Eigen::Matrix4f T_navigation_estimator_ = Eigen::Matrix4f::Identity();
+  bool navigationAlignmentAvailable_ = false;
 
   std::shared_ptr<ThreadedPublisher> threadedOdometryPublisher_;  ///< Odometry publishers.
   std::shared_ptr<ThreadedPublisher> threadedImagePublisher_;  ///< Image publishers.
@@ -270,13 +308,15 @@ class Publisher
   std::map<uint64_t, const okvis::AlignedMap<se::id_t, SubmapObject>*> submapObjects_; ///< Objects in submaps.
   std::map<uint64_t, Eigen::Matrix4f> submapPoses_; ///< Poses of submaps.
   std::mutex submap_mesh_mtx_; ///< Protects cached submap meshes and query visualization state.
-  std::atomic_bool skip_uncolored_ = true; ///< Flag if uncolored vertices should be skipped at mesh publishing
+  std::atomic_bool use_vertex_colours_ = true; ///< Whether RGB vertex colours are available for mesh publishing.
 
   // Vision-Language Query Related Members
   Descriptor text_embedding_vector_; ///< Text embedding vector.
   std::string publishMode_ = "Colors"; ///< Mode which meshes are published: RGB ("Colors") | Text Query ("Activations")
 
   float mesh_cutoff_z_ = std::numeric_limits<float>::max(); ///< z cutoff value for visualisation
+  bool clip_mesh_below_floor_ = false;
+  float mesh_floor_z_ = 0.0f; ///< Lower cutoff in the navigation frame.
 };
 
 }

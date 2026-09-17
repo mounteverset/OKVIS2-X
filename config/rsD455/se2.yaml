@@ -8,7 +8,7 @@ general:
   write_mesh_output: true
 
   # Sensor processing
-  sensor_measurement_downsampling: 2
+  sensor_measurement_downsampling: 1
   depth_image_resolution_downsampling: 2
 
   # Submapping

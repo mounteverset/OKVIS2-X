@@ -80,11 +80,14 @@ imu_parameters:
     g0: [0.0, 0.0, 0.0] # Initial gyro bias [rad/s]
     s_a: [ 1.0,  1.0, 1.0 ] # scale factor for accelerometer measurements: a_true = s_a * a_meas + b_a
     g: 9.81007 # Earth's acceleration due to gravity [m/s^2]
-    T_BS: 
-        [ 1.0, 0.0, 0.0, 0.0,
-          0.0, 1.0, 0.0, 0.0,
-          0.0, 0.0, 1.0, 0.0,
-          0.0, 0.0, 0.0, 1.0 ]
+    # S follows the librealsense optical convention: x right, y down, z forward.
+    # B is target/rs_camera and follows REP-103: x forward, y left, z up.
+    # Both frames use the D455 IMU origin; camera optical extrinsics remain in T_SC.
+    T_BS:
+        [ 0.0,  0.0,  1.0, 0.0,
+         -1.0,  0.0,  0.0, 0.0,
+          0.0, -1.0,  0.0, 0.0,
+          0.0,  0.0,  0.0, 1.0 ]
 
 # frontend: detection etc. 
 frontend_parameters:
@@ -103,6 +106,8 @@ estimator_parameters:
     num_keyframes: 5 # number of keyframes in optimisation window
     num_loop_closure_frames: 5 # number of loop closure frames in optimisation window
     num_imu_frames: 3 # number of frames linked by most recent nonlinear IMU error terms
+    # Continuous VIO output is used as an odometry measurement by the external EKF.
+    # Loop-closing corrections are not continuous odometry, so keep them disabled here.
     do_loop_closures: false # whether to do VI-SLAM or VIO
     do_final_ba: false # Whether to run a full final BA
     enforce_realtime: false # whether to limit the time budget for optimisation

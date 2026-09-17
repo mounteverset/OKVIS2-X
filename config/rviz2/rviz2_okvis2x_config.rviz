@@ -34,7 +34,7 @@ Visualization Manager:
       Length: 1
       Name: World Frame
       Radius: 0.019999999552965164
-      Reference Frame: world
+      Reference Frame: target/okvis_odom
       Value: true
     - Alpha: 0.5
       Cell Size: 1
@@ -272,7 +272,7 @@ Visualization Manager:
   Enabled: true
   Global Options:
     Background Color: 48; 48; 48
-    Fixed Frame: world
+    Fixed Frame: target/map
     Frame Rate: 30
   Name: root
   Tools:

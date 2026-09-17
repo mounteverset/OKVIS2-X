@@ -4,9 +4,12 @@
     <arg name="config_filename" default="" />
     <arg name="se_config_filename" default="" />
     <arg name="csv_path" default="/tmp/"/>
-    <arg name="rs_rgb_exposure" default="100.0"/>
+    <arg name="rs_rgb_exposure" default="0.0"/>
+    <arg name="rs_ir_exposure" default="200.0"/>
     <arg name="republish_images" default="true"/>
-    <arg name="mesh_cutoff_z" default="2.5"/>
+    <arg name="mesh_cutoff_z" default="7.5"/>
+    <arg name="clip_mesh_below_floor" default="false"/>
+    <arg name="mesh_floor_z" default="0.0"/>
     <arg name="save_submap_meshes" default="false"/>
     <arg name="rviz" default="true"/>
     <arg name="mesh" default="realsense.dae"/>
@@ -14,8 +17,19 @@
     <arg name="stereo_network" default="false"/>
     <arg name="depth_fusion" default="false"/>
     <arg name="vision_language" default="false"/>
-    <arg name="object_location_target_frame" default="map"/>
+    <arg name="language_query_node" default="false"/>
+    <arg name="object_location_target_frame" default="target/map"/>
     <arg name="object_location_lookup_timeout_sec" default="5.0"/>
+    <arg name="language_query" default="chair"/>
+    <arg name="language_display_mode" default="Activations"/>
+    <!-- Keep OKVIS's estimator world private. The optional alignment publishes only
+         target/odom -> target/okvis_odom. slam_toolbox owns target/map -> target/odom,
+         so its global correction reaches the mesh through the normal TF chain. -->
+    <arg name="navigation_frame_id" default="target/odom"/>
+    <arg name="estimator_frame_id" default="target/okvis_odom"/>
+    <!-- REP-103 body-style frame at the D455 IMU origin, not an optical frame. -->
+    <arg name="tracking_frame_id" default="target/rs_camera"/>
+    <arg name="publish_navigation_alignment" default="true"/>
     <set_env name="OMP_NUM_THREADS" value="2"/>
     <!-- Add mesh for RVIZ visualization. In case you are using a different mesh, you will have to adjust
          the IMU-to-body extrinsics (T_BS) in the okvis2 config file -->
@@ -24,55 +38,86 @@
         <!-- Set the State publishing rate to value > 0.0 if state publishing needed -->
         <param name="imu_propagated_state_publishing_rate" type="float" value="40.0"/>
         <param name="realsense_rgb_exposure" type="float" value="$(var rs_rgb_exposure)"/>
+        <param name="realsense_ir_exposure" type="float" value="$(var rs_ir_exposure)"/>
         <param name="republish_images" value="$(var republish_images)"/>
         <param name="config_filename" value="$(var config_filename)"/>
         <param name="se_config_filename" value="$(var se_config_filename)"/>
         <param name="csv_path" value="$(var csv_path)"/>
         <param name="mesh_cutoff_z" type="float" value="$(var mesh_cutoff_z)"/>
+        <param name="clip_mesh_below_floor" type="bool" value="$(var clip_mesh_below_floor)"/>
+        <param name="mesh_floor_z" type="float" value="$(var mesh_floor_z)"/>
         <param name="save_submap_meshes" value="$(var save_submap_meshes)"/>
-        <param name="mesh_file" value="file://$(find-pkg-share okvis)/resources/meshes/$(var mesh)"/>
+        <param name="mesh_file" value="package://okvis/resources/meshes/$(var mesh)"/>
+        <param name="navigation_frame_id" value="$(var navigation_frame_id)"/>
+        <param name="estimator_frame_id" value="$(var estimator_frame_id)"/>
+        <param name="tracking_frame_id" value="$(var tracking_frame_id)"/>
+        <param name="publish_navigation_alignment" value="$(var publish_navigation_alignment)"/>
     </node>
 
     <node pkg="okvis" exec="okvis2x_stereo_network_node_realsense" name="okvis" namespace="okvis" if="$(var stereo_network)">
         <!-- Set the State publishing rate to value > 0.0 if state publishing needed -->
         <param name="imu_propagated_state_publishing_rate" type="float" value="40.0"/>
         <param name="realsense_rgb_exposure" type="float" value="$(var rs_rgb_exposure)"/>
+        <param name="realsense_ir_exposure" type="float" value="$(var rs_ir_exposure)"/>
         <param name="republish_images" value="$(var republish_images)"/>
         <param name="config_filename" value="$(var config_filename)"/>
         <param name="se_config_filename" value="$(var se_config_filename)"/>
         <param name="csv_path" value="$(var csv_path)"/>
         <param name="mesh_cutoff_z" type="float" value="$(var mesh_cutoff_z)"/>
+        <param name="clip_mesh_below_floor" type="bool" value="$(var clip_mesh_below_floor)"/>
+        <param name="mesh_floor_z" type="float" value="$(var mesh_floor_z)"/>
         <param name="save_submap_meshes" value="$(var save_submap_meshes)"/>
-        <param name="mesh_file" value="file://$(find-pkg-share okvis)/resources/meshes/$(var mesh)"/>
+        <param name="mesh_file" value="package://okvis/resources/meshes/$(var mesh)"/>
+        <param name="navigation_frame_id" value="$(var navigation_frame_id)"/>
+        <param name="estimator_frame_id" value="$(var estimator_frame_id)"/>
+        <param name="tracking_frame_id" value="$(var tracking_frame_id)"/>
+        <param name="publish_navigation_alignment" value="$(var publish_navigation_alignment)"/>
     </node>
 
     <node pkg="okvis" exec="okvis2x_depthfusion_network_node_realsense" name="okvis" namespace="okvis" if="$(var depth_fusion)">
         <!-- Set the State publishing rate to value > 0.0 if state publishing needed -->
         <param name="imu_propagated_state_publishing_rate" type="float" value="40.0"/>
         <param name="realsense_rgb_exposure" type="float" value="$(var rs_rgb_exposure)"/>
+        <param name="realsense_ir_exposure" type="float" value="$(var rs_ir_exposure)"/>
         <param name="republish_images" value="$(var republish_images)"/>
         <param name="config_filename" value="$(var config_filename)"/>
         <param name="se_config_filename" value="$(var se_config_filename)"/>
         <param name="csv_path" value="$(var csv_path)"/>
         <param name="mesh_cutoff_z" type="float" value="$(var mesh_cutoff_z)"/>
+        <param name="clip_mesh_below_floor" type="bool" value="$(var clip_mesh_below_floor)"/>
+        <param name="mesh_floor_z" type="float" value="$(var mesh_floor_z)"/>
         <param name="save_submap_meshes" value="$(var save_submap_meshes)"/>
-        <param name="mesh_file" value="file://$(find-pkg-share okvis)/resources/meshes/$(var mesh)"/>
+        <param name="mesh_file" value="package://okvis/resources/meshes/$(var mesh)"/>
+        <param name="navigation_frame_id" value="$(var navigation_frame_id)"/>
+        <param name="estimator_frame_id" value="$(var estimator_frame_id)"/>
+        <param name="tracking_frame_id" value="$(var tracking_frame_id)"/>
+        <param name="publish_navigation_alignment" value="$(var publish_navigation_alignment)"/>
     </node>
 
     <node pkg="okvis" exec="okvis2x_language_network_node_realsense" name="okvis" namespace="okvis" if="$(var vision_language)">
         <!-- Set the State publishing rate to value > 0.0 if state publishing needed -->
         <param name="imu_propagated_state_publishing_rate" type="float" value="40.0"/>
         <param name="realsense_rgb_exposure" type="float" value="$(var rs_rgb_exposure)"/>
+        <param name="realsense_ir_exposure" type="float" value="$(var rs_ir_exposure)"/>
         <param name="republish_images" value="$(var republish_images)"/>
         <param name="config_filename" value="$(var config_filename)"/>
         <param name="se_config_filename" value="$(var se_config_filename)"/>
         <param name="csv_path" value="$(var csv_path)"/>
         <param name="mesh_cutoff_z" type="float" value="$(var mesh_cutoff_z)"/>
+        <param name="clip_mesh_below_floor" type="bool" value="$(var clip_mesh_below_floor)"/>
+        <param name="mesh_floor_z" type="float" value="$(var mesh_floor_z)"/>
         <param name="save_submap_meshes" value="$(var save_submap_meshes)"/>
-        <param name="mesh_file" value="file://$(find-pkg-share okvis)/resources/meshes/$(var mesh)"/>
+        <param name="mesh_file" value="package://okvis/resources/meshes/$(var mesh)"/>
+        <param name="navigation_frame_id" value="$(var navigation_frame_id)"/>
+        <param name="estimator_frame_id" value="$(var estimator_frame_id)"/>
+        <param name="tracking_frame_id" value="$(var tracking_frame_id)"/>
+        <param name="publish_navigation_alignment" value="$(var publish_navigation_alignment)"/>
+        <param name="object_query_source_frame" value="$(var estimator_frame_id)"/>
     </node>
 
-    <node pkg="language_feature_node" exec="query_to_tensor" name="language_feature_node" if="$(var vision_language)">
+    <node pkg="language_feature_node" exec="query_to_tensor" name="language_feature_node" if="$(var language_query_node)">
+        <param name="query" value="$(var language_query)"/>
+        <param name="display_mode" value="$(var language_display_mode)"/>
     </node>
 
     <node pkg="language_feature_node" exec="object_location_service" name="language_object_location_service" output="screen" emulate_tty="true" if="$(var vision_language)">

@@ -434,6 +434,32 @@ You find examples for the datasets used in the paper in the respective subfolder
   * `S` denotes the IMU sensor frame $`\underrightarrow{\mathcal{F}}_S`$
   * `B` denotes a (user-specified / robot) body frame $`\underrightarrow{\mathcal{F}}_B`$
 
+  The ROS2 publisher can optionally attach this internal world to an existing Nav2 TF tree
+  without taking ownership of the robot frames. Use a private estimator frame and let the
+  optional alignment publish only `target/odom -> target/okvis_odom`. Slam Toolbox remains
+  the sole owner of `target/map -> target/odom`, so its global corrections propagate to the
+  OKVIS mesh through the normal TF chain. The external OKVIS odometry adapter separately
+  aligns the pose measurement to `target/odom`; it does not publish another navigation TF.
+  For the Husky RealSense launch the defaults produce:
+
+  ```text
+  target/map -> target/odom -> target/base_link -> target/sensor_link -> target/rs_camera
+                         \-> target/okvis_odom (OKVIS mesh and map data)
+  OKVIS odometry message: target/okvis_odom -> target/rs_camera (not broadcast as TF)
+  ```
+
+  The Husky must publish the `target/rs_camera` static transform. OKVIS does not republish
+  that edge or `target/map -> target/odom`; its odometry, paths, landmarks, and meshes remain expressed in
+  `target/okvis_odom`, registered below `target/odom` by the optional alignment TF. The configured
+  `T_BS` must describe the same physical tracking frame named by `tracking_frame_id`.
+  Alignment first uses poses at the same timestamp and falls back to the latest robot TF when
+  odometry trails the camera stamp. The lookup is non-blocking so mesh alignment cannot stall
+  RealSense/IMU processing.
+  In the bundled D455 configuration, `S` uses the librealsense optical convention and
+  `target/rs_camera` is a REP-103 body frame at the same IMU origin. Therefore `T_BS`
+  applies `x_B = z_S`, `y_B = -x_S`, and `z_B = -y_S`. Camera optical geometry
+  remains in the per-camera `T_SC` calibration.
+
   States contain the pose `T_WS` ($`\boldsymbol{T}_{WS}`$) as a position `r_WS`
   ($`_W\mathbf{r}_{S}`$) and quaternion `q_WS` ($`\mathbf{q}_{WS}`$), followed by the velocity
   in World frame `v_W` ($`_{W}\mathbf{v}`$) and gyro biases `b_g` ($`\mathbf{b}_g`$) as well as

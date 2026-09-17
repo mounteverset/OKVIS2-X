@@ -68,6 +68,8 @@ int main(int argc, char **argv) {
   node->declare_parameter("se_config_filename", "");
   node->declare_parameter("imu_propagated_state_publishing_rate", 0.0);
   node->declare_parameter("mesh_cutoff_z", std::numeric_limits<float>::max());
+  node->declare_parameter("clip_mesh_below_floor", false);
+  node->declare_parameter("mesh_floor_z", 0.0);
   node->declare_parameter("save_submap_meshes", false);
   node->declare_parameter("csv_path", "/tmp/");
 
@@ -124,6 +126,11 @@ int main(int argc, char **argv) {
   if(node->get_parameter("mesh_cutoff_z", mesh_cutoff_z)){
     publisher.setMeshCutoffZ(mesh_cutoff_z);
   }
+  bool clip_mesh_below_floor = false;
+  double mesh_floor_z = 0.0;
+  node->get_parameter("clip_mesh_below_floor", clip_mesh_below_floor);
+  node->get_parameter("mesh_floor_z", mesh_floor_z);
+  publisher.setMeshFloorZ(mesh_floor_z, clip_mesh_below_floor);
 
   okvis::ThreadedSlam estimator(parameters, dBowVocDir, submapConfig);
   estimator.setBlocking(false);
@@ -132,12 +139,21 @@ int main(int argc, char **argv) {
   #ifdef SRL_NAV_USE_REALSENSE
 
     // Read Exposure settings and emitter power from launch file
-    float rs_rgb_exposure = 100.0f;
-    node->declare_parameter("realsense_rgb_exposure", 100.0f);
+    float rs_rgb_exposure = 0.0f;
+    node->declare_parameter("realsense_rgb_exposure", 0.0f);
     if(!node->get_parameter("realsense_rgb_exposure", rs_rgb_exposure)) {
       LOG(WARNING) << "Realsense RGB Exposure not specified. Set to a default of " << std::to_string(rs_rgb_exposure) << " [ms].";
     } else {
       LOG(INFO) << "Realsense RGB Exposure set to " << std::to_string(rs_rgb_exposure) << " [ms]";
+    }
+
+    float rs_ir_exposure = 200.0f;
+    node->declare_parameter("realsense_ir_exposure", 200.0f);
+    if(!node->get_parameter("realsense_ir_exposure", rs_ir_exposure)) {
+      LOG(WARNING) << "Realsense IR Exposure not specified. Set to a default of "
+                   << std::to_string(rs_ir_exposure) << " [us].";
+    } else {
+      LOG(INFO) << "Realsense IR Exposure set to " << std::to_string(rs_ir_exposure) << " [us]";
     }
 
     float rs_emitter_power = 360.0f;
@@ -180,7 +196,8 @@ int main(int argc, char **argv) {
     } else {
       LOG(INFO) << "Depth camera enabled";
       realsense.reset(
-        new okvis::RealsenseRgbd(okvis::Realsense::SensorType::D455, rgb, alignDepthToRgb, rs_emitter_power, rs_rgb_exposure));
+        new okvis::RealsenseRgbd(okvis::Realsense::SensorType::D455, rgb, alignDepthToRgb,
+                                rs_emitter_power, rs_rgb_exposure, rs_ir_exposure));
       realsense->setIrSize(parameters.nCameraSystem.cameraGeometry(0)->imageWidth(),
                            parameters.nCameraSystem.cameraGeometry(0)->imageHeight());
     }

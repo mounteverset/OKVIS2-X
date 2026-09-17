@@ -51,6 +51,29 @@ void Publisher::setupNode(std::shared_ptr<rclcpp::Node> node)
   // set up node
   node_ = node;
 
+  navigationFrameId_ = node_->declare_parameter<std::string>("navigation_frame_id", "world");
+  estimatorFrameId_ = node_->declare_parameter<std::string>("estimator_frame_id", "world");
+  trackingFrameId_ = node_->declare_parameter<std::string>("tracking_frame_id", "body");
+  publishNavigationAlignment_ =
+      node_->declare_parameter<bool>("publish_navigation_alignment", false);
+
+  if (publishNavigationAlignment_) {
+    if (navigationFrameId_ == estimatorFrameId_) {
+      RCLCPP_WARN(node_->get_logger(),
+                  "navigation_frame_id and estimator_frame_id are both '%s'; "
+                  "disabling the redundant frame alignment",
+                  navigationFrameId_.c_str());
+      publishNavigationAlignment_ = false;
+    } else {
+      tfBuffer_ = std::make_shared<tf2_ros::Buffer>(node_->get_clock());
+      tfListener_ = std::make_shared<tf2_ros::TransformListener>(*tfBuffer_);
+      tfBroadcaster_ = std::make_shared<tf2_ros::TransformBroadcaster>(node_);
+      RCLCPP_INFO(node_->get_logger(),
+                  "Aligning OKVIS frame '%s' below navigation frame '%s' using tracking frame '%s'",
+                  estimatorFrameId_.c_str(), navigationFrameId_.c_str(), trackingFrameId_.c_str());
+    }
+  }
+
   // set up publishers
   slice_pub_ =              threadedPublisher_->registerPublisher<visualization_msgs::msg::Marker>("se_map_slice");
   pubObometry_ =            threadedOdometryPublisher_->registerPublisher<nav_msgs::msg::Odometry>("okvis_odometry");
@@ -103,6 +126,67 @@ void Publisher::setupNode(std::shared_ptr<rclcpp::Node> node)
 
 Publisher::~Publisher()
 {
+}
+
+void Publisher::publishNavigationAlignment(
+    const okvis::Time& timestamp,
+    const okvis::kinematics::Transformation& T_estimator_tracking)
+{
+  if (!publishNavigationAlignment_) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lock(frameAlignmentMutex_);
+  try {
+    const rclcpp::Time alignmentTime(timestamp.sec, timestamp.nsec);
+    geometry_msgs::msg::TransformStamped navigationToTracking;
+    try {
+      // Never wait here: this function can be reached from sensor-processing
+      // callbacks. Blocking for robot TF can starve RealSense/IMU input.
+      navigationToTracking = tfBuffer_->lookupTransform(
+          navigationFrameId_, trackingFrameId_, alignmentTime);
+    } catch (const tf2::TransformException&) {
+      // Robot odometry commonly trails the camera stamp by one publication
+      // period. For mesh visualization, a small temporal mismatch is safer
+      // than blocking the estimator's input path.
+      navigationToTracking = tfBuffer_->lookupTransform(
+          navigationFrameId_, trackingFrameId_, tf2::TimePointZero);
+    }
+    const Eigen::Isometry3d T_navigation_tracking =
+        tf2::transformToEigen(navigationToTracking);
+    const Eigen::Isometry3d T_tracking_estimator(
+        T_estimator_tracking.inverse().T());
+    const Eigen::Isometry3d T_navigation_estimator =
+        T_navigation_tracking * T_tracking_estimator;
+    T_navigation_estimator_ = T_navigation_estimator.matrix().cast<float>();
+    navigationAlignmentAvailable_ = true;
+
+    geometry_msgs::msg::TransformStamped alignment =
+        tf2::eigenToTransform(T_navigation_estimator);
+    alignment.header.stamp = alignmentTime;
+    alignment.header.frame_id = navigationFrameId_;
+    alignment.child_frame_id = estimatorFrameId_;
+    tfBroadcaster_->sendTransform(alignment);
+  } catch (const tf2::TransformException& ex) {
+    RCLCPP_WARN_THROTTLE(
+        node_->get_logger(), *node_->get_clock(), 5000,
+        "Cannot align OKVIS with Nav2: no transform %s -> %s (%s)",
+        navigationFrameId_.c_str(), trackingFrameId_.c_str(), ex.what());
+  }
+}
+
+bool Publisher::getNavigationFromEstimator(Eigen::Matrix4f& transform)
+{
+  std::lock_guard<std::mutex> lock(frameAlignmentMutex_);
+  transform.setIdentity();
+  if (navigationFrameId_ == estimatorFrameId_) {
+    return true;
+  }
+  if (!navigationAlignmentAvailable_) {
+    return false;
+  }
+  transform = T_navigation_estimator_;
+  return true;
 }
 
 void Publisher::setBodyTransform(const okvis::kinematics::Transformation& T_BS) {
@@ -160,8 +244,8 @@ bool Publisher::realtimePredictAndPublish(const okvis::Time& stamp,
 
   // Odometry
   auto odometryMsg = std::make_shared<nav_msgs::msg::Odometry>();  // Odometry message.
-  odometryMsg->header.frame_id = "world";
-  odometryMsg->child_frame_id = "body";
+  odometryMsg->header.frame_id = estimatorFrameId_;
+  odometryMsg->child_frame_id = trackingFrameId_;
   odometryMsg->header.stamp = t;
 
   // fill orientation
@@ -213,11 +297,12 @@ void Publisher::publishEstimatorUpdate(
   const okvis::kinematics::Transformation T_WS = state.T_WS;
   const kinematics::Transformation T_SB = T_BS_.inverse();
   const okvis::kinematics::Transformation T_WB = T_WS * T_SB;
+  publishNavigationAlignment(state.timestamp, T_WB);
 
   // publish pose:
   auto poseMsg = std::make_shared<geometry_msgs::msg::TransformStamped>(); // Pose message.
-  poseMsg->child_frame_id = "body";
-  poseMsg->header.frame_id = "world";
+  poseMsg->child_frame_id = trackingFrameId_;
+  poseMsg->header.frame_id = estimatorFrameId_;
   poseMsg->header.stamp = t;
   //if ((node_->now() - t).seconds() > 10.0)
   //  poseMsg->header.stamp = node_->now(); // hack for dataset processing
@@ -239,7 +324,7 @@ void Publisher::publishEstimatorUpdate(
   pubTransform_.publish(poseMsg);
 
   // also do the mesh
-  meshMsg_->header.frame_id = "world";
+  meshMsg_->header.frame_id = estimatorFrameId_;
   meshMsg_->header.stamp = t;
   //if ((node_->now() - t).seconds() > 10.0)
   //  meshMsg_->header.stamp = node_->now(); // hack for dataset processing
@@ -271,7 +356,7 @@ void Publisher::publishEstimatorUpdate(
     auto updatedStatePoseMsg = std::make_shared<geometry_msgs::msg::TransformStamped>(); // Pose message.
     const okvis::kinematics::Transformation T_WB = T_WS * T_SB;
     updatedStatePoseMsg->child_frame_id = "body_"+std::to_string(updatedState.second.id.value());
-    updatedStatePoseMsg->header.frame_id = "world";
+    updatedStatePoseMsg->header.frame_id = estimatorFrameId_;
     updatedStatePoseMsg->header.stamp = updatedState_t;
     updatedStatePoseMsg->transform.rotation.x = T_WB.q().x();
     updatedStatePoseMsg->transform.rotation.y = T_WB.q().y();
@@ -295,7 +380,7 @@ void Publisher::publishEstimatorUpdate(
   // now for the path (in segments of 1000 state IDs)
   auto path = std::make_shared<visualization_msgs::msg::Marker>(); // The path message.
   path->header.stamp = t;
-  path->header.frame_id = "world";
+  path->header.frame_id = estimatorFrameId_;
   path->ns = "okvis_path";
   path->type = visualization_msgs::msg::Marker::LINE_STRIP; // Type of object
   path->action = 0; // 0 add/modify an object, 1 (dprcd), 2 deletes an object, 3 deletes all objects
@@ -379,10 +464,10 @@ void Publisher::publishEstimatorUpdate(
     pointsMatched.back().z = point[2] / point[3];
     pointsMatched.back().g = 255 * (std::min(0.1f, (float)lm.quality) / 0.1f);
   }
-  pointsMatched.header.frame_id = "world";
+  pointsMatched.header.frame_id = estimatorFrameId_;
   auto pointsMatchedMsg = std::make_shared<sensor_msgs::msg::PointCloud2>();
   pcl::toROSMsg(pointsMatched, *pointsMatchedMsg);
-  pointsMatchedMsg->header.frame_id = "world";
+  pointsMatchedMsg->header.frame_id = estimatorFrameId_;
 
 #if PCL_VERSION >= PCL_VERSION_CALC(1,7,0)
   std_msgs::msg::Header header;
@@ -412,7 +497,7 @@ void Publisher::setupImageTopics(const okvis::cameras::NCameraSystem & nCameraSy
   }
   std::string name = "Top Debug View";
   pubImages_[name] = threadedImagePublisher_->registerPublisher<sensor_msgs::msg::Image>("top_debug_view");
-  skip_uncolored_ = rgb_found;
+  use_vertex_colours_ = rgb_found;
 #ifdef OKVIS_COLIDMAP
   name = "language_rgb";
   pubImages_[name] = threadedImagePublisher_->registerPublisher<sensor_msgs::msg::Image>("language_rgb");
@@ -454,9 +539,38 @@ void Publisher::publishSubmapsAsCallback(std::unordered_map<uint64_t, okvis::kin
   std::lock_guard<std::mutex> lock(submap_mesh_mtx_);
   constexpr size_t n = okvis::SupereightMapType::SurfaceMesh::value_type::num_vertexes;
 
+  Eigen::Matrix4f T_navigation_estimator = Eigen::Matrix4f::Identity();
+  const bool apply_mesh_floor =
+      clip_mesh_below_floor_ &&
+      getNavigationFromEstimator(T_navigation_estimator);
+  if (clip_mesh_below_floor_ && !apply_mesh_floor) {
+    RCLCPP_WARN_THROTTLE(
+        node_->get_logger(), *node_->get_clock(), 5000,
+        "Mesh floor clipping is waiting for transform %s -> %s",
+        navigationFrameId_.c_str(), estimatorFrameId_.c_str());
+  }
+  const auto triangle_crosses_mesh_floor =
+      [&](const Eigen::Vector3f& v0, const Eigen::Vector3f& v1,
+          const Eigen::Vector3f& v2) {
+        if (!apply_mesh_floor) {
+          return false;
+        }
+        const Eigen::Vector3f z_navigation(
+            (T_navigation_estimator * v0.homogeneous()).z(),
+            (T_navigation_estimator * v1.homogeneous()).z(),
+            (T_navigation_estimator * v2.homogeneous()).z());
+        return z_navigation.minCoeff() < mesh_floor_z_;
+      };
+
   std_msgs::msg::Header header;
-  header.stamp = node_->now();
-  header.frame_id = "world";
+  // Submap meshes are persistent geometry in the estimator frame, not a
+  // measurement that must be transformed at the time it was generated.  A
+  // zero stamp makes RViz resolve the latest available navigation-to-estimator
+  // transform.  This avoids dropping a mesh when mesh generation/publication
+  // or initial frame alignment takes longer than the TF buffer history.
+  header.stamp.sec = 0;
+  header.stamp.nanosec = 0;
+  header.frame_id = estimatorFrameId_;
 
   // iterate over updated submaps and add them to our attribute holding the different submaps
   for (auto& it: submapLookup) {
@@ -496,9 +610,25 @@ void Publisher::publishSubmapsAsCallback(std::unordered_map<uint64_t, okvis::kin
 
     submapPoses_[it.first] = T_OM;
     size_t valMeshCnt = 0;
+    size_t cutoffFilteredTriangleCount = 0;
+    size_t floorFilteredTriangleCount = 0;
+    size_t uncoloredGreyTriangleCount = 0;
+    size_t invalidIdFilteredTriangleCount = 0;
+    const auto logTriangleCounts = [&](const char* mode, const size_t publishedTriangleCount) {
+      LOG(INFO) << "[mesh-publish] source=initial"
+                << " submap=" << it.first
+                << " mode=" << mode
+                << " raw_triangles=" << mesh.size()
+                << " published_triangles=" << publishedTriangleCount
+                << " dropped_triangles=" << (mesh.size() - publishedTriangleCount)
+                << " cutoff_z=" << cutoffFilteredTriangleCount
+                << " floor=" << floorFilteredTriangleCount
+                << " uncolored_grey=" << uncoloredGreyTriangleCount
+                << " invalid_object_id=" << invalidIdFilteredTriangleCount;
+    };
 
     #ifdef OKVIS_COLIDMAP
-    if(skip_uncolored_){
+    if(use_vertex_colours_){
       meshMarker.colors.clear();
       meshMarker.colors.resize(n * mesh.size());
     }
@@ -509,37 +639,48 @@ void Publisher::publishSubmapsAsCallback(std::unordered_map<uint64_t, okvis::kin
         const Eigen::Vector3f v2_W = (T_OM * (mesh[i].vertexes[2].homogeneous())).template head<3>();
         const float triangle_max_z_W = Eigen::Vector3f(v0_W.z(), v1_W.z(), v2_W.z()).maxCoeff();
         if (triangle_max_z_W > mesh_cutoff_z_) {
+          cutoffFilteredTriangleCount++;
+          continue;
+        }
+        if (triangle_crosses_mesh_floor(v0_W, v1_W, v2_W)) {
+          floorFilteredTriangleCount++;
           continue;
         }
 
-        meshMarker.points.resize(n * mesh.size());
         tf::pointEigenToMsg(v0_W.template cast<double>(), meshMarker.points[n * valMeshCnt + 0]);
         tf::pointEigenToMsg(v1_W.template cast<double>(), meshMarker.points[n * valMeshCnt + 1]);
         tf::pointEigenToMsg(v2_W.template cast<double>(), meshMarker.points[n * valMeshCnt + 2]);
         if constexpr(okvis::SupereightMapType::SurfaceMesh::value_type::col_ == se::Colour::On) { // Check for valid colours
-          if(!skip_uncolored_){
-            goto skip_color;
+          if(use_vertex_colours_) {
+            const bool hasVertexColours = mesh[i].colour.vertexes.has_value();
+            if(!hasVertexColours) {
+              uncoloredGreyTriangleCount++;
+            }
+            for(size_t v = 0; v < n; v++) {
+              auto& msg_colour = meshMarker.colors[n * valMeshCnt + v];
+              if(hasVertexColours) {
+                const auto& mesh_colour = mesh[i].colour.vertexes.value()[v];
+                msg_colour.r = float(mesh_colour.r) / UINT8_MAX;
+                msg_colour.g = float(mesh_colour.g) / UINT8_MAX;
+                msg_colour.b = float(mesh_colour.b) / UINT8_MAX;
+              }
+              else {
+                msg_colour.r = 0.8f;
+                msg_colour.g = 0.8f;
+                msg_colour.b = 0.8f;
+              }
+              msg_colour.a = 1.0f;
+            }
           }
-          if(!mesh[i].colour.vertexes) {
-            continue;
-          }
-          for(size_t v = 0; v < n; v++) {
-            auto& msg_colour = meshMarker.colors[n * valMeshCnt + v];
-            const auto& mesh_colour = mesh[i].colour.vertexes.value()[v];
-            msg_colour.r = float(mesh_colour.r) / UINT8_MAX;
-            msg_colour.g = float(mesh_colour.g) / UINT8_MAX;
-            msg_colour.b = float(mesh_colour.b) / UINT8_MAX;
-            msg_colour.a = 1.0;
-          }
-          skip_color:;
         }
         valMeshCnt ++;
       }
-      if(skip_uncolored_) {
-        meshMarker.points.resize(n * valMeshCnt);
+      meshMarker.points.resize(n * valMeshCnt);
+      if(use_vertex_colours_) {
         meshMarker.colors.resize(n * valMeshCnt);
       }
       submapMeshLookup_rgb_[it.first] = meshMarker;
+      logTriangleCounts("Colors", valMeshCnt);
     }
     else if ( containsObjects && publishMode_ == "Activations" ) {
       meshMarker.colors.clear();
@@ -555,28 +696,38 @@ void Publisher::publishSubmapsAsCallback(std::unordered_map<uint64_t, okvis::kin
         const Eigen::Vector3f v2_W = (T_OM * (mesh[i].vertexes[2].homogeneous())).template head<3>();
         const float triangle_max_z_W = Eigen::Vector3f(v0_W.z(), v1_W.z(), v2_W.z()).maxCoeff();
         if (triangle_max_z_W > mesh_cutoff_z_) {
+          cutoffFilteredTriangleCount++;
+          continue;
+        }
+        if (triangle_crosses_mesh_floor(v0_W, v1_W, v2_W)) {
+          floorFilteredTriangleCount++;
+          continue;
+        }
+        if(mesh[i].id.id == se::g_not_mapped || mesh[i].id.id == se::g_no_id) {
+          invalidIdFilteredTriangleCount++;
           continue;
         }
         for (size_t j = 0; j < n; j++) {
-
-          if(!(mesh[i].id.id == se::g_not_mapped || mesh[i].id.id == se::g_no_id)){
-            const Eigen::Vector3f vertex_W = (T_OM * mesh[i].vertexes[j].homogeneous()).template head<3>();
-            meshMarker.points[valMeshCnt].x = vertex_W.x();
-            meshMarker.points[valMeshCnt].y = vertex_W.y();
-            meshMarker.points[valMeshCnt].z = vertex_W.z();
-            std_msgs::msg::ColorRGBA face_color;
-            face_color.a = 1;
-            face_color.r = float(mesh[i].colour.face.value().r) / UINT8_MAX;
-            face_color.g = float(mesh[i].colour.face.value().g) / UINT8_MAX;
-            face_color.b = float(mesh[i].colour.face.value().b) / UINT8_MAX;
-            meshMarker.colors[valMeshCnt] = face_color;
-            valMeshCnt ++;
-          }
+          const Eigen::Vector3f vertex_W = (T_OM * mesh[i].vertexes[j].homogeneous()).template head<3>();
+          meshMarker.points[valMeshCnt].x = vertex_W.x();
+          meshMarker.points[valMeshCnt].y = vertex_W.y();
+          meshMarker.points[valMeshCnt].z = vertex_W.z();
+          std_msgs::msg::ColorRGBA face_color;
+          face_color.a = 1;
+          face_color.r = float(mesh[i].colour.face.value().r) / UINT8_MAX;
+          face_color.g = float(mesh[i].colour.face.value().g) / UINT8_MAX;
+          face_color.b = float(mesh[i].colour.face.value().b) / UINT8_MAX;
+          meshMarker.colors[valMeshCnt] = face_color;
+          valMeshCnt ++;
         }
       }
       meshMarker.points.resize(valMeshCnt);
       meshMarker.colors.resize(valMeshCnt);
       submapMeshLookup_embedding_[it.first] = meshMarker;
+      logTriangleCounts("Activations", valMeshCnt / n);
+    }
+    else if ( publishMode_ == "Activations" ) {
+      logTriangleCounts("Activations(no-objects)", 0);
     }
     #else
     for (size_t i = 0; i < mesh.size(); i++) {
@@ -585,6 +736,11 @@ void Publisher::publishSubmapsAsCallback(std::unordered_map<uint64_t, okvis::kin
       const Eigen::Vector3f v2_W = (T_OM * (mesh[i].vertexes[2].homogeneous())).template head<3>();
       const float triangle_max_z_W = Eigen::Vector3f(v0_W.z(), v1_W.z(), v2_W.z()).maxCoeff();
       if (triangle_max_z_W > mesh_cutoff_z_) {
+        cutoffFilteredTriangleCount++;
+        continue;
+      }
+      if (triangle_crosses_mesh_floor(v0_W, v1_W, v2_W)) {
+        floorFilteredTriangleCount++;
         continue;
       }
   
@@ -595,6 +751,7 @@ void Publisher::publishSubmapsAsCallback(std::unordered_map<uint64_t, okvis::kin
     }
     meshMarker.points.resize(n * valMeshCnt);
     submapMeshLookup_rgb_[it.first] = meshMarker;
+    logTriangleCounts("Geometry", valMeshCnt);
     #endif
   }
 
@@ -657,7 +814,7 @@ void Publisher::publishFieldSliceAsCallback(
   auto msg = std::make_shared<visualization_msgs::msg::Marker>();
   msg->header.stamp.sec = latest_state.timestamp.sec;
   msg->header.stamp.nanosec = latest_state.timestamp.nsec;
-  msg->header.frame_id = "world";
+  msg->header.frame_id = estimatorFrameId_;
   msg->ns = "field_slice";
   msg->id = 0;
   msg->type = visualization_msgs::msg::Marker::TRIANGLE_LIST; //CUBE_LIST
@@ -764,7 +921,7 @@ void Publisher::publishAlignmentPointsAsCallback(const okvis::Time& timestamp, c
       alignPoints.back().b = 0.0f;
     }
   }
-  alignPoints.header.frame_id = "world";
+  alignPoints.header.frame_id = estimatorFrameId_;
 
 #if PCL_VERSION >= PCL_VERSION_CALC(1,7,0)
   std_msgs::msg::Header header;
@@ -784,11 +941,13 @@ void Publisher::publishRealTimePropagation(const okvis::Time& time, const Eigen:
                                            const Eigen::Vector3d& linear_velocity, const Eigen::Vector3d& angular_velocity)
 {
   rclcpp::Time t(time.sec, time.nsec);
+  const okvis::kinematics::Transformation T_estimator_tracking(position, orientation);
+  publishNavigationAlignment(time, T_estimator_tracking);
   
   // Odometry
   auto odometryMsg = std::make_shared<nav_msgs::msg::Odometry>();  // Odometry message.
-  odometryMsg->header.frame_id = "world";
-  odometryMsg->child_frame_id = "body";
+  odometryMsg->header.frame_id = estimatorFrameId_;
+  odometryMsg->child_frame_id = trackingFrameId_;
   odometryMsg->header.stamp = t;
 
   // fill orientation
@@ -834,9 +993,35 @@ void Publisher::republishMeshes()
 
   constexpr size_t n = SupereightMapType::SurfaceMesh::value_type::num_vertexes;
 
+  Eigen::Matrix4f T_navigation_estimator = Eigen::Matrix4f::Identity();
+  const bool apply_mesh_floor =
+      clip_mesh_below_floor_ &&
+      getNavigationFromEstimator(T_navigation_estimator);
+  if (clip_mesh_below_floor_ && !apply_mesh_floor) {
+    RCLCPP_WARN_THROTTLE(
+        node_->get_logger(), *node_->get_clock(), 5000,
+        "Mesh floor clipping is waiting for transform %s -> %s",
+        navigationFrameId_.c_str(), estimatorFrameId_.c_str());
+  }
+  const auto triangle_crosses_mesh_floor =
+      [&](const Eigen::Vector3f& v0, const Eigen::Vector3f& v1,
+          const Eigen::Vector3f& v2) {
+        if (!apply_mesh_floor) {
+          return false;
+        }
+        const Eigen::Vector3f z_navigation(
+            (T_navigation_estimator * v0.homogeneous()).z(),
+            (T_navigation_estimator * v1.homogeneous()).z(),
+            (T_navigation_estimator * v2.homogeneous()).z());
+        return z_navigation.minCoeff() < mesh_floor_z_;
+      };
+
   std_msgs::msg::Header header;
-  header.stamp = node_->now();
-  header.frame_id = "world";
+  // Re-published submap meshes are also persistent estimator-frame geometry;
+  // use the latest TF rather than the time at which re-meshing started.
+  header.stamp.sec = 0;
+  header.stamp.nanosec = 0;
+  header.frame_id = estimatorFrameId_;
 
   // Note: ToDo: Text_embedding_vector_ is set before
   for(auto cached_mesh : submapSurfaceMesh_){
@@ -861,6 +1046,22 @@ void Publisher::republishMeshes()
     meshMarker.points.clear();
     meshMarker.points.resize(n * mesh.size());
     size_t valMeshCnt = 0;
+    size_t cutoffFilteredTriangleCount = 0;
+    size_t floorFilteredTriangleCount = 0;
+    size_t uncoloredGreyTriangleCount = 0;
+    size_t invalidIdFilteredTriangleCount = 0;
+    const auto logTriangleCounts = [&](const char* mode, const size_t publishedTriangleCount) {
+      LOG(INFO) << "[mesh-publish] source=republish"
+                << " submap=" << cached_mesh.first
+                << " mode=" << mode
+                << " raw_triangles=" << mesh.size()
+                << " published_triangles=" << publishedTriangleCount
+                << " dropped_triangles=" << (mesh.size() - publishedTriangleCount)
+                << " cutoff_z=" << cutoffFilteredTriangleCount
+                << " floor=" << floorFilteredTriangleCount
+                << " uncolored_grey=" << uncoloredGreyTriangleCount
+                << " invalid_object_id=" << invalidIdFilteredTriangleCount;
+    };
 
     #ifdef OKVIS_COLIDMAP
     meshMarker.colors.clear();
@@ -873,6 +1074,11 @@ void Publisher::republishMeshes()
         const Eigen::Vector3f v2_W = (submapPoses_[cached_mesh.first] * (mesh[i].vertexes[2].homogeneous())).template head<3>();
         const float triangle_max_z_W = Eigen::Vector3f(v0_W.z(), v1_W.z(), v2_W.z()).maxCoeff();
         if (triangle_max_z_W > mesh_cutoff_z_) {
+          cutoffFilteredTriangleCount++;
+          continue;
+        }
+        if (triangle_crosses_mesh_floor(v0_W, v1_W, v2_W)) {
+          floorFilteredTriangleCount++;
           continue;
         }
 
@@ -882,16 +1088,24 @@ void Publisher::republishMeshes()
       
         if constexpr(okvis::SupereightMapType::SurfaceMesh::value_type::col_ == se::Colour::On) {
           // Check for valid colours
-          if(!mesh[i].colour.vertexes) {
-            continue;
+          const bool hasVertexColours = mesh[i].colour.vertexes.has_value();
+          if(!hasVertexColours) {
+            uncoloredGreyTriangleCount++;
           }
           for(size_t v = 0; v < n; v++) {
             auto& msg_colour = meshMarker.colors[n * valMeshCnt + v];
-            const auto& mesh_colour = mesh[i].colour.vertexes.value()[v];
-            msg_colour.r = float(mesh_colour.r) / UINT8_MAX;
-            msg_colour.g = float(mesh_colour.g) / UINT8_MAX;
-            msg_colour.b = float(mesh_colour.b) / UINT8_MAX;
-            msg_colour.a = 1.0;
+            if(hasVertexColours) {
+              const auto& mesh_colour = mesh[i].colour.vertexes.value()[v];
+              msg_colour.r = float(mesh_colour.r) / UINT8_MAX;
+              msg_colour.g = float(mesh_colour.g) / UINT8_MAX;
+              msg_colour.b = float(mesh_colour.b) / UINT8_MAX;
+            }
+            else {
+              msg_colour.r = 0.8f;
+              msg_colour.g = 0.8f;
+              msg_colour.b = 0.8f;
+            }
+            msg_colour.a = 1.0f;
           }
         }
         valMeshCnt ++;
@@ -899,11 +1113,13 @@ void Publisher::republishMeshes()
       meshMarker.points.resize(n * valMeshCnt);
       meshMarker.colors.resize(n * valMeshCnt);
       submapMeshLookup_rgb_[cached_mesh.first] = meshMarker;
+      logTriangleCounts("Colors", valMeshCnt);
     }
     else if(publishMode_ == "Activations")
     {
       auto objects_it = submapObjects_.find(cached_mesh.first);
       if(objects_it == submapObjects_.end() || objects_it->second == nullptr || objects_it->second->empty()) {
+        logTriangleCounts("Activations(no-objects)", 0);
         continue;
       }
       Descriptor query(text_embedding_vector_.data());
@@ -917,27 +1133,35 @@ void Publisher::republishMeshes()
         const Eigen::Vector3f v2_W = (submapPoses_[cached_mesh.first] * (mesh[i].vertexes[2].homogeneous())).template head<3>();
         const float triangle_max_z_W = Eigen::Vector3f(v0_W.z(), v1_W.z(), v2_W.z()).maxCoeff();
         if (triangle_max_z_W > mesh_cutoff_z_) {
+          cutoffFilteredTriangleCount++;
+          continue;
+        }
+        if (triangle_crosses_mesh_floor(v0_W, v1_W, v2_W)) {
+          floorFilteredTriangleCount++;
+          continue;
+        }
+        if(mesh[i].id.id == se::g_not_mapped || mesh[i].id.id == se::g_no_id) {
+          invalidIdFilteredTriangleCount++;
           continue;
         }
         for (size_t j = 0; j < n; j++) {
-          if(!(mesh[i].id.id == se::g_not_mapped || mesh[i].id.id == se::g_no_id)){
-            const Eigen::Vector3f vertex_W = (submapPoses_[cached_mesh.first] * mesh[i].vertexes[j].homogeneous()).template head<3>();
-            meshMarker.points[valMeshCnt].x = vertex_W.x();
-            meshMarker.points[valMeshCnt].y = vertex_W.y();
-            meshMarker.points[valMeshCnt].z = vertex_W.z();
-            std_msgs::msg::ColorRGBA face_color;
-            face_color.a = 1;
-            face_color.r = float(mesh[i].colour.face.value().r) / UINT8_MAX;
-            face_color.g = float(mesh[i].colour.face.value().g) / UINT8_MAX;
-            face_color.b = float(mesh[i].colour.face.value().b) / UINT8_MAX;
-            meshMarker.colors[valMeshCnt] = face_color;
-            valMeshCnt ++;
-          }
+          const Eigen::Vector3f vertex_W = (submapPoses_[cached_mesh.first] * mesh[i].vertexes[j].homogeneous()).template head<3>();
+          meshMarker.points[valMeshCnt].x = vertex_W.x();
+          meshMarker.points[valMeshCnt].y = vertex_W.y();
+          meshMarker.points[valMeshCnt].z = vertex_W.z();
+          std_msgs::msg::ColorRGBA face_color;
+          face_color.a = 1;
+          face_color.r = float(mesh[i].colour.face.value().r) / UINT8_MAX;
+          face_color.g = float(mesh[i].colour.face.value().g) / UINT8_MAX;
+          face_color.b = float(mesh[i].colour.face.value().b) / UINT8_MAX;
+          meshMarker.colors[valMeshCnt] = face_color;
+          valMeshCnt ++;
         }
       }
       meshMarker.points.resize(valMeshCnt);
       meshMarker.colors.resize(valMeshCnt);
       submapMeshLookup_embedding_[cached_mesh.first] = meshMarker;
+      logTriangleCounts("Activations", valMeshCnt / n);
     }
     #else
     for (size_t i = 0; i < mesh.size(); i++) {
@@ -946,6 +1170,11 @@ void Publisher::republishMeshes()
       const Eigen::Vector3f v2_W = (submapPoses_[cached_mesh.first] * (mesh[i].vertexes[2].homogeneous())).template head<3>();
       const float triangle_max_z_W = Eigen::Vector3f(v0_W.z(), v1_W.z(), v2_W.z()).maxCoeff();
       if (triangle_max_z_W > mesh_cutoff_z_) {
+        cutoffFilteredTriangleCount++;
+        continue;
+      }
+      if (triangle_crosses_mesh_floor(v0_W, v1_W, v2_W)) {
+        floorFilteredTriangleCount++;
         continue;
       }
 
@@ -956,6 +1185,7 @@ void Publisher::republishMeshes()
     }
     meshMarker.points.resize(n * valMeshCnt);
     submapMeshLookup_rgb_[cached_mesh.first] = meshMarker;
+    logTriangleCounts("Geometry", valMeshCnt);
     #endif
   }
 
