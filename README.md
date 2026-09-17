@@ -460,6 +460,17 @@ You find examples for the datasets used in the paper in the respective subfolder
   applies `x_B = z_S`, `y_B = -x_S`, and `z_B = -y_S`. Camera optical geometry
   remains in the per-camera `T_SC` calibration.
 
+  The D455 IR exposure can be changed while the node is running through ROS 2
+  parameters. Manual mode remains the default; set auto-exposure or switch back
+  to a fixed exposure as follows:
+
+  ```bash
+  ros2 param set /okvis/okvis realsense_ir_auto_exposure true
+  ros2 param set /okvis/okvis realsense_ir_auto_exposure false
+  ros2 param set /okvis/okvis realsense_ir_exposure 200.0
+  ros2 param set /okvis/okvis realsense_ir_gain 16.0
+  ```
+
   States contain the pose `T_WS` ($`\boldsymbol{T}_{WS}`$) as a position `r_WS`
   ($`_W\mathbf{r}_{S}`$) and quaternion `q_WS` ($`\mathbf{q}_{WS}`$), followed by the velocity
   in World frame `v_W` ($`_{W}\mathbf{v}`$) and gyro biases `b_g` ($`\mathbf{b}_g`$) as well as

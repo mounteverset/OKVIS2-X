@@ -19,6 +19,7 @@
 #include <okvis/RealsenseRgbd.hpp>
 
 #include <chrono>
+#include <cmath>
 #include <thread>
 
 namespace okvis {
@@ -78,6 +79,7 @@ void RealsenseRgbd::processFrame(const rs2::frame &frame) {
       const bool supports_md_1 = ir1.supports_frame_metadata(RS2_FRAME_METADATA_FRAME_EMITTER_MODE);
       if(supportsMetadata_ && (!supports_md_0 || !supports_md_1)) {
         LOG(WARNING)<< "reading the emitter mode is not supported, turning off emitter";
+        std::lock_guard<std::mutex> lock(irSettingsMutex_);
         rs2::device selected_device = profile_.get_device();
         auto depth_sensor = selected_device.first<rs2::depth_sensor>();
         depth_sensor.set_option(RS2_OPTION_EMITTER_ON_OFF, 0.f);
@@ -170,6 +172,115 @@ bool RealsenseRgbd::processDepth_(const rs2::frameset &frame, std::map<size_t, c
   return true;
 }
 
+bool RealsenseRgbd::applyIrExposureSettingsLocked_(rs2::depth_sensor& depthSensor,
+                                                   std::string& error) {
+  error.clear();
+  try {
+    // Pause alternating emitter mode while changing the sensor controls. The
+    // D455 firmware can reject exposure writes while alternation is active.
+    depthSensor.set_option(RS2_OPTION_EMITTER_ON_OFF, 0.0f);
+
+    if(irAutoExposure_) {
+      depthSensor.set_option(RS2_OPTION_ENABLE_AUTO_EXPOSURE, 1.0f);
+      depthSensor.set_option(RS2_OPTION_EMITTER_ON_OFF, 1.0f);
+      return true;
+    }
+
+    depthSensor.set_option(RS2_OPTION_ENABLE_AUTO_EXPOSURE, 0.0f);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    for(int attempt = 1; attempt <= 5; ++attempt) {
+      try {
+        depthSensor.set_option(RS2_OPTION_EXPOSURE, irExposure_);
+        depthSensor.set_option(RS2_OPTION_GAIN, irGain_);
+        depthSensor.set_option(RS2_OPTION_EMITTER_ON_OFF, 1.0f);
+        return true;
+      } catch(const rs2::error& optionError) {
+        if(attempt == 5) {
+          error = optionError.what();
+        } else {
+          LOG(WARNING) << "Could not set IR exposure (attempt " << attempt
+                       << "/5): " << optionError.what() << ". Retrying.";
+          std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+      }
+    }
+  } catch(const rs2::error& optionError) {
+    error = optionError.what();
+  }
+
+  // Keep the stream usable if a runtime manual setting is rejected. The
+  // caller records auto-exposure as the active mode after this fallback.
+  try {
+    depthSensor.set_option(RS2_OPTION_ENABLE_AUTO_EXPOSURE, 1.0f);
+    depthSensor.set_option(RS2_OPTION_EMITTER_ON_OFF, 1.0f);
+  } catch(const rs2::error& fallbackError) {
+    if(error.empty()) {
+      error = fallbackError.what();
+    } else {
+      error += "; auto-exposure fallback failed: ";
+      error += fallbackError.what();
+    }
+  }
+  return false;
+}
+
+bool RealsenseRgbd::setIrExposureSettings(bool autoExposure, float exposure,
+                                          float gain, std::string* error) {
+  if(!std::isfinite(exposure) || exposure <= 0.0f) {
+    if(error) {
+      *error = "IR exposure must be finite and greater than zero";
+    }
+    return false;
+  }
+  if(!std::isfinite(gain) || gain < 0.0f) {
+    if(error) {
+      *error = "IR gain must be finite and non-negative";
+    }
+    return false;
+  }
+
+  std::lock_guard<std::mutex> lock(irSettingsMutex_);
+  irAutoExposure_ = autoExposure;
+  irExposure_ = exposure;
+  irGain_ = gain;
+
+  if(!streaming_) {
+    if(error) {
+      error->clear();
+    }
+    return true;
+  }
+
+  try {
+    auto depthSensor = profile_.get_device().first<rs2::depth_sensor>();
+    std::string applyError;
+    if(applyIrExposureSettingsLocked_(depthSensor, applyError)) {
+      if(error) {
+        error->clear();
+      }
+      return true;
+    }
+
+    // applyIrExposureSettingsLocked_ falls back to auto-exposure after a
+    // failed manual update, so keep the cached mode consistent with hardware.
+    irAutoExposure_ = true;
+    if(error) {
+      *error = applyError;
+    }
+    return false;
+  } catch(const rs2::error& deviceError) {
+    if(error) {
+      *error = deviceError.what();
+    }
+    return false;
+  }
+}
+
+RealsenseRgbd::IrExposureSettings RealsenseRgbd::irExposureSettings() const {
+  std::lock_guard<std::mutex> lock(irSettingsMutex_);
+  return {irAutoExposure_, irExposure_, irGain_};
+}
+
 bool RealsenseRgbd::startStreaming() {
   bool success = startStreaming_(irSize_, 30, rgbSize_, 15);
   cfg_.enable_stream(RS2_STREAM_DEPTH, irSize_.width, irSize_.height, RS2_FORMAT_ANY, 30);
@@ -183,36 +294,14 @@ bool RealsenseRgbd::startStreaming() {
   // Enable the emitter
   depth_sensor.set_option(RS2_OPTION_EMITTER_ENABLED, 1.f);
 
-  // Configure the IR sensors before enabling alternating emitter mode. The D455
-  // firmware can reject exposure XU writes with EAGAIN once alternation is active.
-  depth_sensor.set_option(RS2_OPTION_ENABLE_AUTO_EXPOSURE, 0.0f);
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  bool manualIrConfigured = false;
-  for(int attempt = 1; attempt <= 5; ++attempt) {
-    try {
-      depth_sensor.set_option(RS2_OPTION_EXPOSURE, irExposure_);
-      depth_sensor.set_option(RS2_OPTION_GAIN, 16.0f);
-      manualIrConfigured = true;
-      break;
-    } catch(const rs2::error& error) {
-      if(attempt < 5) {
-        LOG(WARNING) << "Could not set outdoor IR exposure (attempt " << attempt
-                     << "/5): " << error.what() << ". Retrying.";
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      } else {
-        LOG(ERROR) << "Could not set outdoor IR exposure after 5 attempts: "
-                   << error.what()
-                   << ". Falling back to IR auto-exposure without emitter alternation.";
-      }
+  {
+    std::lock_guard<std::mutex> lock(irSettingsMutex_);
+    std::string exposureError;
+    if(!applyIrExposureSettingsLocked_(depth_sensor, exposureError)) {
+      irAutoExposure_ = true;
+      LOG(ERROR) << "Could not configure IR exposure; using auto-exposure fallback: "
+                 << exposureError;
     }
-  }
-  if(manualIrConfigured) {
-    // Enable alternating emitter mode only after all exposure controls are set.
-    depth_sensor.set_option(RS2_OPTION_EMITTER_ON_OFF, 1.f);
-  } else {
-    // Preserve usable VIO images if manual exposure cannot be configured. Depth
-    // frames will not be emitted in this fallback mode.
-    depth_sensor.set_option(RS2_OPTION_ENABLE_AUTO_EXPOSURE, 1.0f);
   }
   // Enable global timestamps, shared across the sensors.
   selected_device.first<rs2::depth_sensor>().set_option(RS2_OPTION_GLOBAL_TIME_ENABLED, true);

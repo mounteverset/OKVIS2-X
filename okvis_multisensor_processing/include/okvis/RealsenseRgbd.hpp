@@ -21,6 +21,9 @@
 
 #include <glog/logging.h>
 
+#include <mutex>
+#include <string>
+
 #include <okvis/assert_macros.hpp>
 #include <okvis/Parameters.hpp>
 #include <okvis/FrameTypedefs.hpp>
@@ -42,6 +45,26 @@ public:
   RealsenseRgbd(SensorType sensorType, bool enableRgb = false,
                 bool alignDepthToRgb = false, double emitterPower = 150.0,
                 float rgbExposure = 0.0f, float irExposure = 200.0f);
+
+  struct IrExposureSettings {
+    bool autoExposure;
+    float exposure;
+    float gain;
+  };
+
+  /**
+   * @brief Configure IR exposure before or during streaming.
+   * @param autoExposure If true, let the D455 control IR exposure automatically.
+   * @param exposure Manual exposure in microseconds, used when autoExposure is false.
+   * @param gain Manual IR gain, used when autoExposure is false.
+   * @param error Optional description of a RealSense option-write failure.
+   * @return True if the requested settings were applied or stored successfully.
+   */
+  bool setIrExposureSettings(bool autoExposure, float exposure, float gain,
+                             std::string* error = nullptr);
+
+  /// @brief Return the currently requested IR exposure settings.
+  IrExposureSettings irExposureSettings() const;
 
   /// @brief Starts streaming.
   /// @return True, if successful
@@ -69,6 +92,12 @@ private:
   bool alignDepthToRgb_ = false; ///< Will align to RGB camera, else to left IR.
   double emitterPower_ = 150.0; ///< The emitter power. Unfortunately, this is not adaptive...
   float irExposure_ = 200.0f; ///< Manual IR exposure in microseconds.
+  float irGain_ = 16.0f; ///< Manual IR gain.
+  bool irAutoExposure_ = false; ///< Whether the IR stereo pair uses auto-exposure.
+  mutable std::mutex irSettingsMutex_; ///< Protects runtime IR option updates.
+
+  bool applyIrExposureSettingsLocked_(rs2::depth_sensor& depthSensor,
+                                      std::string& error);
 };
 
 }

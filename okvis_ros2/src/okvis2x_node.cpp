@@ -40,6 +40,7 @@
 #include <okvis/ThreadedSlam.hpp>
 #include <okvis/ros2/Publisher.hpp>
 #include <okvis/ThreadedPublisher.hpp>
+#include <okvis/ros2/RealsenseParameters.hpp>
 
 #include <std_srvs/srv/set_bool.hpp>
 
@@ -156,6 +157,14 @@ int main(int argc, char **argv) {
       LOG(INFO) << "Realsense IR Exposure set to " << std::to_string(rs_ir_exposure) << " [us]";
     }
 
+    bool rs_ir_auto_exposure = false;
+    node->declare_parameter("realsense_ir_auto_exposure", false);
+    node->get_parameter("realsense_ir_auto_exposure", rs_ir_auto_exposure);
+
+    float rs_ir_gain = 16.0f;
+    node->declare_parameter("realsense_ir_gain", 16.0f);
+    node->get_parameter("realsense_ir_gain", rs_ir_gain);
+
     float rs_emitter_power = 360.0f;
     node->declare_parameter("realsense_emitter_power", 360.0f);
     if(!node->get_parameter("realsense_emitter_power", rs_emitter_power)) {
@@ -190,16 +199,31 @@ int main(int argc, char **argv) {
 
     // realsense sensor
     std::unique_ptr<okvis::Realsense> realsense;
+    okvis::RealsenseRgbd* realsenseRgbd = nullptr;
+    std::shared_ptr<rclcpp::node_interfaces::OnSetParametersCallbackHandle>
+        realsenseIrParameterCallback;
     if(!depth) {
       LOG(INFO) << "No depth camera enabled";
       realsense.reset(new okvis::Realsense(okvis::Realsense::SensorType::D455, rgb, rs_rgb_exposure));
     } else {
       LOG(INFO) << "Depth camera enabled";
-      realsense.reset(
-        new okvis::RealsenseRgbd(okvis::Realsense::SensorType::D455, rgb, alignDepthToRgb,
-                                rs_emitter_power, rs_rgb_exposure, rs_ir_exposure));
+      auto rgbd = std::make_unique<okvis::RealsenseRgbd>(
+          okvis::Realsense::SensorType::D455, rgb, alignDepthToRgb,
+          rs_emitter_power, rs_rgb_exposure, rs_ir_exposure);
+      realsenseRgbd = rgbd.get();
+      realsense = std::move(rgbd);
       realsense->setIrSize(parameters.nCameraSystem.cameraGeometry(0)->imageWidth(),
                            parameters.nCameraSystem.cameraGeometry(0)->imageHeight());
+    }
+    if(realsenseRgbd != nullptr) {
+      std::string irSettingsError;
+      if(!realsenseRgbd->setIrExposureSettings(
+             rs_ir_auto_exposure, rs_ir_exposure, rs_ir_gain, &irSettingsError)) {
+        LOG(ERROR) << "Invalid initial IR exposure settings: " << irSettingsError;
+        return EXIT_FAILURE;
+      }
+      realsenseIrParameterCallback = okvis::ros2::registerRealsenseIrExposureParameters(
+          node, realsenseRgbd);
     }
     if(rgb) {
       realsense->setRgbSize(parameters.nCameraSystem.cameraGeometry(2)->imageWidth(),

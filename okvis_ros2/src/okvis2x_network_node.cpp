@@ -38,6 +38,7 @@
   #include <okvis/ros2/Subscriber.hpp>
 #endif
 #include <okvis/ros2/Publisher.hpp>
+#include <okvis/ros2/RealsenseParameters.hpp>
 #include <okvis/ThreadedSlam.hpp>
 #include <okvis/DatasetWriter.hpp>
 #include <okvis/ViParametersReader.hpp>
@@ -197,6 +198,14 @@ int main(int argc, char **argv) {
       LOG(INFO) << "Realsense IR Exposure set to " << std::to_string(rs_ir_exposure) << " [us]";
     }
 
+    bool rs_ir_auto_exposure = false;
+    node->declare_parameter("realsense_ir_auto_exposure", false);
+    node->get_parameter("realsense_ir_auto_exposure", rs_ir_auto_exposure);
+
+    float rs_ir_gain = 16.0f;
+    node->declare_parameter("realsense_ir_gain", 16.0f);
+    node->get_parameter("realsense_ir_gain", rs_ir_gain);
+
     float rs_emitter_power = 360.0f;
     node->declare_parameter("realsense_emitter_power", 360.0f);
     if(!node->get_parameter("realsense_emitter_power", rs_emitter_power)) {
@@ -231,6 +240,9 @@ int main(int argc, char **argv) {
 
     // realsense sensor
     std::unique_ptr<okvis::Realsense> realsense;
+    okvis::RealsenseRgbd* realsenseRgbd = nullptr;
+    std::shared_ptr<rclcpp::node_interfaces::OnSetParametersCallbackHandle>
+        realsenseIrParameterCallback;
     #if defined(OKVIS_STEREO_NETWORK_PROCESSOR) || defined(OKVIS_DFUSION_NETWORK_PROCESSOR)
       realsense.reset(new okvis::Realsense(okvis::Realsense::SensorType::D455, rgb, rs_rgb_exposure));
       realsense->setIrSize(parameters.nCameraSystem.cameraGeometry(0)->imageWidth(),
@@ -244,10 +256,22 @@ int main(int argc, char **argv) {
         LOG(INFO) << "RGB camera enabled";
       }
     #else
-      realsense.reset(new okvis::RealsenseRgbd(okvis::Realsense::SensorType::D455, true, false,
-                                              rs_emitter_power, rs_rgb_exposure,
-                                              rs_ir_exposure));
+      auto rgbd = std::make_unique<okvis::RealsenseRgbd>(
+          okvis::Realsense::SensorType::D455, true, false,
+          rs_emitter_power, rs_rgb_exposure, rs_ir_exposure);
+      realsenseRgbd = rgbd.get();
+      realsense = std::move(rgbd);
     #endif
+    if(realsenseRgbd != nullptr) {
+      std::string irSettingsError;
+      if(!realsenseRgbd->setIrExposureSettings(
+             rs_ir_auto_exposure, rs_ir_exposure, rs_ir_gain, &irSettingsError)) {
+        LOG(ERROR) << "Invalid initial IR exposure settings: " << irSettingsError;
+        return EXIT_FAILURE;
+      }
+      realsenseIrParameterCallback = okvis::ros2::registerRealsenseIrExposureParameters(
+          node, realsenseRgbd);
+    }
   #else
     // subscriber
     #if defined(OKVIS_LANGUAGE_NETWORK_PROCESSOR)
