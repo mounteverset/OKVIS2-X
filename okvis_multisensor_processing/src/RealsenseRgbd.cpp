@@ -18,12 +18,16 @@
 
 #include <okvis/RealsenseRgbd.hpp>
 
+#include <chrono>
+#include <thread>
+
 namespace okvis {
 
 RealsenseRgbd::RealsenseRgbd(okvis::Realsense::SensorType sensorType, bool enableRgb, 
-                             bool alignDepthToRgb, double emitterPower, float rgbExposure)
+                             bool alignDepthToRgb, double emitterPower, float rgbExposure,
+                             float irExposure)
   : Realsense(sensorType, enableRgb, rgbExposure), alignDepthToRgb_(alignDepthToRgb), 
-    emitterPower_(emitterPower) {
+    emitterPower_(emitterPower), irExposure_(irExposure) {
   OKVIS_ASSERT_TRUE(Exception, sensorType == okvis::Realsense::SensorType::D455,
                     "Depth channel not supported")
 }
@@ -178,8 +182,38 @@ bool RealsenseRgbd::startStreaming() {
   depth_sensor.set_option(RS2_OPTION_LASER_POWER, emitterPower_);
   // Enable the emitter
   depth_sensor.set_option(RS2_OPTION_EMITTER_ENABLED, 1.f);
-  // Enable alternating emitter mode
-  depth_sensor.set_option(RS2_OPTION_EMITTER_ON_OFF, 1.f);
+
+  // Configure the IR sensors before enabling alternating emitter mode. The D455
+  // firmware can reject exposure XU writes with EAGAIN once alternation is active.
+  depth_sensor.set_option(RS2_OPTION_ENABLE_AUTO_EXPOSURE, 0.0f);
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  bool manualIrConfigured = false;
+  for(int attempt = 1; attempt <= 5; ++attempt) {
+    try {
+      depth_sensor.set_option(RS2_OPTION_EXPOSURE, irExposure_);
+      depth_sensor.set_option(RS2_OPTION_GAIN, 16.0f);
+      manualIrConfigured = true;
+      break;
+    } catch(const rs2::error& error) {
+      if(attempt < 5) {
+        LOG(WARNING) << "Could not set outdoor IR exposure (attempt " << attempt
+                     << "/5): " << error.what() << ". Retrying.";
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      } else {
+        LOG(ERROR) << "Could not set outdoor IR exposure after 5 attempts: "
+                   << error.what()
+                   << ". Falling back to IR auto-exposure without emitter alternation.";
+      }
+    }
+  }
+  if(manualIrConfigured) {
+    // Enable alternating emitter mode only after all exposure controls are set.
+    depth_sensor.set_option(RS2_OPTION_EMITTER_ON_OFF, 1.f);
+  } else {
+    // Preserve usable VIO images if manual exposure cannot be configured. Depth
+    // frames will not be emitted in this fallback mode.
+    depth_sensor.set_option(RS2_OPTION_ENABLE_AUTO_EXPOSURE, 1.0f);
+  }
   // Enable global timestamps, shared across the sensors.
   selected_device.first<rs2::depth_sensor>().set_option(RS2_OPTION_GLOBAL_TIME_ENABLED, true);
   selected_device.first<rs2::motion_sensor>().set_option(RS2_OPTION_GLOBAL_TIME_ENABLED, true);
@@ -192,10 +226,9 @@ bool RealsenseRgbd::startStreaming() {
     rgb_sensor.set_option(RS2_OPTION_EXPOSURE, rgbExposure_);
     rgb_sensor.set_option(RS2_OPTION_WHITE_BALANCE, 4500);
     rgb_sensor.set_option(RS2_OPTION_BACKLIGHT_COMPENSATION, false);
+  } else {
+    rgb_sensor.set_option(RS2_OPTION_ENABLE_AUTO_EXPOSURE, 1.0f);
   }
-
-  // set IR exposure to auto
-  depth_sensor.set_option(RS2_OPTION_ENABLE_AUTO_EXPOSURE, 1.0f); 
 
   // Make sure depth scale is initialised properly.
   depth_scale_ = selected_device.first<rs2::depth_sensor>().get_depth_scale();

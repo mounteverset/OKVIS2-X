@@ -180,12 +180,21 @@ int main(int argc, char **argv) {
   #ifdef SRL_NAV_USE_REALSENSE
 
     // Read Exposure settings and emitter power from launch file
-    float rs_rgb_exposure = 100.0f;
-    node->declare_parameter("realsense_rgb_exposure", 100.0f);
+    float rs_rgb_exposure = 0.0f;
+    node->declare_parameter("realsense_rgb_exposure", 0.0f);
     if(!node->get_parameter("realsense_rgb_exposure", rs_rgb_exposure)) {
       LOG(WARNING) << "Realsense RGB Exposure not specified. Set to a default of " << std::to_string(rs_rgb_exposure) << " [ms].";
     } else {
       LOG(INFO) << "Realsense RGB Exposure set to " << std::to_string(rs_rgb_exposure) << " [ms]";
+    }
+
+    float rs_ir_exposure = 200.0f;
+    node->declare_parameter("realsense_ir_exposure", 200.0f);
+    if(!node->get_parameter("realsense_ir_exposure", rs_ir_exposure)) {
+      LOG(WARNING) << "Realsense IR Exposure not specified. Set to a default of "
+                   << std::to_string(rs_ir_exposure) << " [us].";
+    } else {
+      LOG(INFO) << "Realsense IR Exposure set to " << std::to_string(rs_ir_exposure) << " [us]";
     }
 
     float rs_emitter_power = 360.0f;
@@ -235,7 +244,9 @@ int main(int argc, char **argv) {
         LOG(INFO) << "RGB camera enabled";
       }
     #else
-      realsense.reset(new okvis::RealsenseRgbd(okvis::Realsense::SensorType::D455, true, false, rs_emitter_power, rs_rgb_exposure));
+      realsense.reset(new okvis::RealsenseRgbd(okvis::Realsense::SensorType::D455, true, false,
+                                              rs_emitter_power, rs_rgb_exposure,
+                                              rs_ir_exposure));
     #endif
   #else
     // subscriber

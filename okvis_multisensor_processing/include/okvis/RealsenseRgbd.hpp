@@ -38,9 +38,10 @@ public:
   /// @param alignDepthToRgb If true, will align to RGB camera, else to left IR.
   /// @param emitterPower Set the emitter power. Unfortunately, this is not adaptive...
   /// @param rgbExposure The exposure for the RGB camera. Set to 0 to enable auto-exposure.
+  /// @param irExposure The manual exposure for the IR stereo pair in microseconds.
   RealsenseRgbd(SensorType sensorType, bool enableRgb = false,
                 bool alignDepthToRgb = false, double emitterPower = 150.0,
-                float rgbExposure = 0.0f);
+                float rgbExposure = 0.0f, float irExposure = 200.0f);
 
   /// @brief Starts streaming.
   /// @return True, if successful
@@ -67,6 +68,7 @@ private:
   bool supportsMetadata_ = true; ///< Supports metadata for reading emitter mode.
   bool alignDepthToRgb_ = false; ///< Will align to RGB camera, else to left IR.
   double emitterPower_ = 150.0; ///< The emitter power. Unfortunately, this is not adaptive...
+  float irExposure_ = 200.0f; ///< Manual IR exposure in microseconds.
 };
 
 }

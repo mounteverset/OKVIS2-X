@@ -18,6 +18,8 @@
 
 #include <okvis/Realsense.hpp>
 
+#include <opencv2/imgproc.hpp>
+
 
 namespace okvis {
 
@@ -177,7 +179,19 @@ bool Realsense::processRgb_(const rs2::frameset &frame, std::map<size_t,cv::Mat>
   int rgb_image_index = rgb.get_frame_number();
   if (lastRGBImgIdx_ < rgb_image_index) {
     lastRGBImgIdx_ = rgb_image_index;
-    frameInOut[2] = frame2Mat(rgb, rgbSize_.width, rgbSize_.height, CV_8UC3);
+    const auto format = rgb.get_profile().format();
+    if (format == RS2_FORMAT_YUYV) {
+      const cv::Mat yuyv = frame2Mat(rgb, rgbSize_.width, rgbSize_.height, CV_8UC2);
+      cv::cvtColor(yuyv, frameInOut[2], cv::COLOR_YUV2BGR_YUYV);
+    } else if (format == RS2_FORMAT_BGR8) {
+      frameInOut[2] = frame2Mat(rgb, rgbSize_.width, rgbSize_.height, CV_8UC3).clone();
+    } else if (format == RS2_FORMAT_RGB8) {
+      const cv::Mat rgb_image = frame2Mat(rgb, rgbSize_.width, rgbSize_.height, CV_8UC3);
+      cv::cvtColor(rgb_image, frameInOut[2], cv::COLOR_RGB2BGR);
+    } else {
+      LOG(ERROR) << "Unsupported RealSense color format: " << rs2_format_to_string(format);
+      return false;
+    }
     return true;
   } else {
     return false;
@@ -388,7 +402,10 @@ bool Realsense::startStreaming_(const cv::Size& irSize, const uint irFps, const 
   // add color image, if callback is defined
   if(enableRgb_) {
     OKVIS_ASSERT_TRUE(Exception, sensorType_ == SensorType::D455, "RGB requested but not supported")
-    cfg_.enable_stream(RS2_STREAM_COLOR, rgbSize.width, rgbSize.height, RS2_FORMAT_BGR8, rgbFps);
+    // The D455 exposes YUYV as its native color profile. Requesting BGR8 relies on
+    // librealsense's optional format-conversion layer, which is not present in
+    // minimal/RSUSB builds. Convert the native frames to BGR in processRgb_().
+    cfg_.enable_stream(RS2_STREAM_COLOR, rgbSize.width, rgbSize.height, RS2_FORMAT_YUYV, rgbFps);
   }
   return true;
 }
