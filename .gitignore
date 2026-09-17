@@ -5,3 +5,6 @@
 *.png
 *.asv
 /documentation
+
+# Large locally downloaded inference weights.
+/resources/*.pt
