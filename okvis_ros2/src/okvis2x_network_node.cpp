@@ -44,6 +44,7 @@
 #include <okvis/SubmappingInterface.hpp>
 #include <okvis/Processor.hpp>
 #include <geometry_msgs/msg/point_stamped.hpp>
+#include <geometry_msgs/msg/transform_stamped.hpp>
 #if defined(OKVIS_STEREO_NETWORK_PROCESSOR) || defined(OKVIS_DFUSION_NETWORK_PROCESSOR)
   #if defined(OKVIS_STEREO_NETWORK_PROCESSOR)
     #include <okvis/Stereo2DepthProcessor.hpp>
@@ -401,11 +402,48 @@ int main(int argc, char **argv) {
                       << "] SubmappingInterface::findObjectLocations returned "
                       << objectLocations.size() << " locations in " << lookupMs << " ms";
 
+            geometry_msgs::msg::TransformStamped sourceToTargetTransform;
+            int64_t transformLookupMs = 0;
+            if (requestedTargetFrame != objectQuerySourceFrame) {
+              const auto transformLookupStart = std::chrono::steady_clock::now();
+              try {
+                // Object locations are map positions in the OKVIS world frame, not
+                // measurements tied to the service callback time. Use one latest
+                // transform snapshot for every candidate in this response.
+                sourceToTargetTransform = tfBuffer->lookupTransform(
+                  requestedTargetFrame, objectQuerySourceFrame, tf2::TimePointZero,
+                  tf2::durationFromSec(0.2));
+                transformLookupMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - transformLookupStart).count();
+                LOG(INFO) << "[object-location " << requestId
+                          << "] Looked up latest transform from source_frame='"
+                          << objectQuerySourceFrame << "' to target_frame='"
+                          << requestedTargetFrame << "' in " << transformLookupMs << " ms";
+              } catch (const tf2::TransformException& ex) {
+                transformLookupMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - transformLookupStart).count();
+                LOG(WARNING) << "[object-location " << requestId
+                             << "] Could not look up latest transform from source_frame='"
+                             << objectQuerySourceFrame << "' to target_frame='"
+                             << requestedTargetFrame << "': " << ex.what()
+                             << ". Returning an empty response.";
+                const auto totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - requestStart).count();
+                LOG(INFO) << "[object-location " << requestId << "] Finished request in "
+                          << totalMs << " ms; candidates=" << objectLocations.size()
+                          << ", response_locations=0, transformed_or_copied=0"
+                          << ", transform_lookup_failed=1"
+                          << ", transform_lookup_ms=" << transformLookupMs
+                          << ", transform_failures=0";
+                return;
+              }
+            }
+
             size_t transformedLocations = 0;
             size_t transformFailures = 0;
             for (const auto& objectLocation : objectLocations) {
               geometry_msgs::msg::PointStamped pointIn;
-              pointIn.header.stamp = node->now();
+              pointIn.header.stamp = builtin_interfaces::msg::Time{};
               pointIn.header.frame_id = objectQuerySourceFrame;
               pointIn.point.x = objectLocation.position_W.x();
               pointIn.point.y = objectLocation.position_W.y();
@@ -418,6 +456,7 @@ int main(int argc, char **argv) {
                         << ", z=" << pointIn.point.z;
 
               if (requestedTargetFrame == objectQuerySourceFrame) {
+                pointIn.header.frame_id = requestedTargetFrame;
                 response->locations.push_back(pointIn);
                 transformedLocations++;
                 continue;
@@ -425,7 +464,8 @@ int main(int argc, char **argv) {
 
               try {
                 geometry_msgs::msg::PointStamped pointOut;
-                pointOut = tfBuffer->transform(pointIn, requestedTargetFrame, tf2::durationFromSec(0.2));
+                tf2::doTransform(pointIn, pointOut, sourceToTargetTransform);
+                pointOut.header.frame_id = requestedTargetFrame;
                 response->locations.push_back(pointOut);
                 transformedLocations++;
               } catch (const tf2::TransformException& ex) {
@@ -442,6 +482,8 @@ int main(int argc, char **argv) {
                       << totalMs << " ms; candidates=" << objectLocations.size()
                       << ", response_locations=" << response->locations.size()
                       << ", transformed_or_copied=" << transformedLocations
+                      << ", transform_lookup_failed=0"
+                      << ", transform_lookup_ms=" << transformLookupMs
                       << ", transform_failures=" << transformFailures;
           });
   #endif
